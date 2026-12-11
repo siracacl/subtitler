@@ -147,6 +147,19 @@ All environment variables are optional. API servers, models, and concurrency can
 
 > When using the web GUI, server configuration (API URL, key, model, concurrency) is managed per-server in the **API Servers** panel and does not require environment variables.
 
+### Model list for the env server
+
+When no server is enabled in the **API Servers** panel, the web GUI uses `SUBTITLER_BASE_URL` / `SUBTITLER_API_KEY`. The **Model** dropdown is filled from that endpoint's `/models` list (e.g. a LiteLLM proxy); `SUBTITLER_MODEL` only sets the preselected default. The API key never leaves the backend.
+
+The same list is available over HTTP:
+
+```bash
+curl http://localhost:8642/models
+# {"base_url": "...", "default": "...", "models": ["model-a", "model-b"]}
+```
+
+`POST /start` and `POST /estimate` accept an optional `"model"` field to pick one of these models.
+
 ### SMB auto-mount (Docker)
 
 Set these in `stack.env` to mount a network share on container startup:

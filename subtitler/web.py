@@ -520,6 +520,9 @@ class GUIHandler(BaseHTTPRequestHandler):
             browse_path = unquote(qs.get("path", ["/"])[0])
             self._handle_browse(browse_path)
 
+        elif parsed.path == "/models":
+            self._handle_models()
+
         elif parsed.path == "/smb/list":
             self._json_response({
                 "mounts": [
@@ -610,6 +613,7 @@ class GUIHandler(BaseHTTPRequestHandler):
                 "language": body.get("language") or None,
                 "forced_only": body.get("forced_only", False),
                 "output_format": body.get("output_format", "vtt"),
+                "model": (body.get("model") or "").strip() or None,
             })
 
             thread = threading.Thread(target=_run_pipeline, args=(config, servers), daemon=True)
@@ -755,6 +759,7 @@ class GUIHandler(BaseHTTPRequestHandler):
             "language": body.get("language") or None,
             "forced_only": body.get("forced_only", False),
             "concurrency": 1,  # sequential for accurate timing
+            "model": (body.get("model") or "").strip() or None,
         })
 
         # Find first stream with subtitle frames
@@ -849,6 +854,32 @@ class GUIHandler(BaseHTTPRequestHandler):
             self._json_response({"error": str(e)}, 500)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def _handle_models(self):
+        """List models available to the stack.env server (SUBTITLER_BASE_URL /
+        SUBTITLER_API_KEY). The key stays server-side."""
+        config = load_config()
+        url = f"{config.base_url.rstrip('/')}/models"
+        headers = {"Authorization": f"Bearer {config.api_key}"} if config.api_key else {}
+        try:
+            import httpx
+            resp = httpx.get(url, headers=headers, timeout=15.0)
+            resp.raise_for_status()
+            data = resp.json()
+            models = sorted({m["id"] for m in data.get("data", []) if isinstance(m, dict) and m.get("id")})
+        except Exception as e:
+            self._json_response({
+                "error": f"Could not fetch models from {url}: {e}",
+                "base_url": config.base_url,
+                "default": config.model,
+                "models": [],
+            }, 502)
+            return
+        self._json_response({
+            "base_url": config.base_url,
+            "default": config.model,
+            "models": models,
+        })
 
     def _json_response(self, data, status=200):
         self.send_response(status)
@@ -1437,6 +1468,18 @@ _HTML = r"""<!DOCTYPE html>
         <option value="srt">SRT</option>
       </select>
     </div>
+    <div class="option" style="grid-column: span 2;">
+      <label>Model <span id="modelSource" style="text-transform:none;color:#555;"></span></label>
+      <div style="display:flex;gap:0.5rem;">
+        <select id="optModel" style="flex:1;" onchange="localStorage.setItem('subtitler_model', this.value)">
+          <option value="">Loading models...</option>
+        </select>
+        <button class="btn-add-server" type="button" onclick="loadModels()" title="Reload model list">&#x21bb;</button>
+      </div>
+      <div id="modelHint" style="font-size:0.75rem;color:#666;margin-top:0.3rem;">
+        Used when no API server below is enabled.
+      </div>
+    </div>
     <div class="option checkbox-option" style="grid-column: span 2;">
       <input type="checkbox" id="optForced" />
       <label style="margin: 0; text-transform: none; font-size: 0.95rem; color: #ccc;">
@@ -1533,6 +1576,46 @@ _HTML = r"""<!DOCTYPE html>
 let eventSource = null;
 let scannedFolder = null;
 let currentBrowsePath = '/';
+
+/* --- Models (stack.env server) --- */
+
+function loadModels() {
+  const sel = document.getElementById('optModel');
+  const hint = document.getElementById('modelHint');
+  sel.innerHTML = '<option value="">Loading models...</option>';
+  fetch('/models').then(r => r.json()).then(data => {
+    document.getElementById('modelSource').textContent = data.base_url ? '(' + data.base_url + ')' : '';
+    const models = data.models || [];
+    const saved = localStorage.getItem('subtitler_model');
+    if (!models.length) {
+      // Fall back to the configured default so processing still works
+      sel.innerHTML = '';
+      const o = document.createElement('option');
+      o.value = data.default || ''; o.textContent = (data.default || '(none)') + ' (default)';
+      sel.appendChild(o);
+      hint.textContent = data.error || 'No models returned by the server.';
+      hint.style.color = '#e06c6c';
+      return;
+    }
+    sel.innerHTML = '';
+    models.forEach(m => {
+      const o = document.createElement('option');
+      o.value = m; o.textContent = m;
+      sel.appendChild(o);
+    });
+    if (saved && models.includes(saved)) sel.value = saved;
+    else if (models.includes(data.default)) sel.value = data.default;
+    hint.textContent = models.length + ' model(s) available. Used when no API server below is enabled.';
+    hint.style.color = '#666';
+  }).catch(e => {
+    hint.textContent = 'Could not load models: ' + e;
+    hint.style.color = '#e06c6c';
+  });
+}
+
+function getSelectedModel() {
+  return document.getElementById('optModel').value || undefined;
+}
 
 /* --- Servers --- */
 
@@ -1890,6 +1973,7 @@ function runEstimate() {
     body: JSON.stringify({
       folder, subs_per_stream: subsPerFile,
       servers: enabledServers.length ? enabledServers : undefined,
+      model: getSelectedModel(),
       language: language.length ? language : null,
       forced_only: forcedOnly
     })
@@ -2034,6 +2118,7 @@ function startProcessing() {
       forced_only: document.getElementById('optForced').checked,
       output_format: document.getElementById('optFormat').value,
       servers: enabledServers.length ? enabledServers : undefined,
+      model: getSelectedModel(),
     })
   });
 }
@@ -2089,6 +2174,7 @@ document.getElementById('folderPath').addEventListener('keydown', e => {
 // Load mounts and servers on startup
 refreshMounts();
 renderServers();
+loadModels();
 
 // Check for running job on page load
 fetch('/status').then(r => r.json()).then(data => {
