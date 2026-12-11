@@ -45,6 +45,26 @@ def _strip_thinking(text: str) -> str:
     return re.sub(r"<\|[^|>]{1,40}\|>", "", text)
 
 
+# Best-effort "disable thinking" switches. Not every provider accepts them
+# (Anthropic rejects unknown fields with HTTP 400 "Extra inputs are not
+# permitted"), so a server that rejects one gets it dropped from then on.
+OPTIONAL_PARAMS = ("chat_template_kwargs", "thinking", "reasoning")
+_REJECTION_HINTS = ("extra inputs", "not permitted", "unrecognized", "unknown", "unsupported", "not supported")
+
+
+def _rejected_optional_params(payload: dict, error_body: str) -> set[str]:
+    """Optional params in payload that a 400 response body complains about."""
+    body = error_body.lower()
+    sent = [p for p in OPTIONAL_PARAMS if p in payload]
+    named = {p for p in sent if p in body}
+    if named:
+        return named
+    # Generic "extra field" rejection that doesn't name the field: drop them all
+    if any(h in body for h in _REJECTION_HINTS):
+        return set(sent)
+    return set()
+
+
 @dataclass
 class ServerConfig:
     """Configuration for a single API server."""
@@ -58,6 +78,8 @@ class ServerConfig:
 class OCRClient:
     def __init__(self, config: Config = None, stop_check=None, server: ServerConfig = None):
         self.stop_check = stop_check
+        # Optional params this server rejected; never sent again
+        self.rejected_params: set[str] = set()
         if server:
             self.base_url = server.base_url
             self.model = server.model
@@ -125,6 +147,9 @@ class OCRClient:
                 # models (e.g. Qwen3.x); ignored by models without reasoning.
                 payload["reasoning"] = {"enabled": False}
 
+            for param in self.rejected_params:
+                payload.pop(param, None)
+
             url = f"{self.base_url.rstrip('/')}/chat/completions"
 
             rate_limit_waits = 0
@@ -136,6 +161,15 @@ class OCRClient:
                         retry_after = float(resp.headers.get("retry-after", "2"))
                         await asyncio.sleep(min(retry_after, 30.0))
                         resp = await self.client.post(url, json=payload)
+                    if resp.status_code == 400:
+                        rejected = _rejected_optional_params(payload, resp.text)
+                        if rejected:
+                            # Server doesn't support these switches: drop them
+                            # for good and retry without spending an attempt
+                            self.rejected_params |= rejected
+                            for param in rejected:
+                                payload.pop(param, None)
+                            resp = await self.client.post(url, json=payload)
                     resp.raise_for_status()
                     data = resp.json()
                     content = data["choices"][0]["message"]["content"]
